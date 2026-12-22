@@ -492,7 +492,7 @@ It runs `arcbridge drift --reindex` (self-contained — rebuilds the index from 
 That's expected — `index.db` is a derived cache and is gitignored. ArcBridge recreates it from the YAML/markdown sources automatically on the next command.
 
 **`arcbridge init` didn't index anything ("0 files").**
-The TypeScript indexer needs a `tsconfig.json` (per service for monorepos). For C#/.NET the Roslyn backend needs the .NET 8+ SDK; without it, ArcBridge falls back to a tree-sitter parser that needs no SDK.
+The TypeScript indexer needs a `tsconfig.json` (per service for monorepos). For C#/.NET the Roslyn backend needs the .NET 10+ SDK; without it, ArcBridge falls back to a tree-sitter parser that needs no SDK.
 
 ## License
 

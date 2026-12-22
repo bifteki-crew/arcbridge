@@ -1,7 +1,6 @@
 import ts from "typescript";
 import { relative, join } from "node:path";
 import { existsSync, readFileSync } from "node:fs";
-import { execFileSync } from "node:child_process";
 import YAML from "yaml";
 import type { Database } from "../db/connection.js";
 import { transaction } from "../db/connection.js";
@@ -21,7 +20,15 @@ import {
   writeSymbols,
   writeDependencies,
 } from "./db-writer.js";
-import { indexDotnetProjectRoslyn, findDotnetProject, hasIndexerProject, hasGlobalTool } from "./dotnet-indexer.js";
+import {
+  indexDotnetProjectRoslyn,
+  findDotnetProject,
+  hasIndexerProject,
+  hasCompatibleSourceSdk,
+  hasGlobalTool,
+  DotnetIndexerUnavailableError,
+} from "./dotnet-indexer.js";
+import { logWarn } from "../utils/log.js";
 import { indexCSharpTreeSitter } from "./csharp/indexer.js";
 import { indexPythonTreeSitter } from "./python/indexer.js";
 import { indexGoTreeSitter } from "./go/indexer.js";
@@ -94,13 +101,21 @@ export async function indexProject(
   indexPackageDependencies(db, options.manifestDir ?? options.projectRoot, options.service ?? "main");
 
   if (resolvedLanguage === "csharp") {
-    const backend = resolveCSharpBackend(options.projectRoot);
+    const { backend, explicit } = resolveCSharpBackendChoice(options.projectRoot);
     if (backend === "roslyn") {
-      return indexDotnetProjectRoslyn(db, {
-        projectRoot: options.projectRoot,
-        service: options.service,
-        scanRoot: options.scanRoot,
-      });
+      try {
+        return indexDotnetProjectRoslyn(db, {
+          projectRoot: options.projectRoot,
+          service: options.service,
+          scanRoot: options.scanRoot,
+        });
+      } catch (err) {
+        // `auto` picked Roslyn only because the tool is on PATH; if it cannot
+        // run (typically: its .NET runtime is missing), degrade to tree-sitter
+        // rather than index nothing. An explicit `roslyn` setting still fails.
+        if (explicit || !(err instanceof DotnetIndexerUnavailableError)) throw err;
+        logWarn("Roslyn C# indexer could not run; falling back to tree-sitter", err);
+      }
     }
     return await indexCSharpTreeSitter(db, {
       projectRoot: options.projectRoot,
@@ -353,6 +368,13 @@ function pruneStaleServices(db: Database, keep: string[]): void {
  * 2. If "auto": global tool on PATH → Roslyn, else dotnet CLI + monorepo project → Roslyn, else tree-sitter
  */
 export function resolveCSharpBackend(projectRoot: string): CSharpBackend {
+  return resolveCSharpBackendChoice(projectRoot).backend;
+}
+
+/** Like {@link resolveCSharpBackend}, also reporting whether config chose it explicitly. */
+export function resolveCSharpBackendChoice(
+  projectRoot: string,
+): { backend: CSharpBackend; explicit: boolean } {
   // Use the existing config loader for validated config access
   const { config, error } = loadConfig(projectRoot);
   let setting = config?.indexing?.csharp_indexer;
@@ -374,28 +396,20 @@ export function resolveCSharpBackend(projectRoot: string): CSharpBackend {
   }
 
   if (setting === "roslyn" || setting === "tree-sitter") {
-    return setting;
+    return { backend: setting, explicit: true };
   }
 
   // Auto: prefer global tool, then monorepo source + dotnet CLI, else tree-sitter
   if (hasGlobalTool()) {
-    return "roslyn";
+    return { backend: "roslyn", explicit: false };
   }
 
   // Global tool not found — check if dotnet CLI + monorepo indexer project are available
-  if (hasIndexerProject()) {
-    try {
-      execFileSync("dotnet", ["--version"], {
-        encoding: "utf-8",
-        timeout: 5000,
-      });
-      return "roslyn";
-    } catch {
-      // .NET SDK not available
-    }
+  if (hasIndexerProject() && hasCompatibleSourceSdk(projectRoot)) {
+    return { backend: "roslyn", explicit: false };
   }
 
-  return "tree-sitter";
+  return { backend: "tree-sitter", explicit: false };
 }
 
 function indexTypeScriptProject(

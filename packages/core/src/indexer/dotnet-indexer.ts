@@ -10,6 +10,8 @@ import type { IndexResult, ExtractedSymbol } from "./types.js";
 import type { ExtractedDependency } from "./dependency-extractor.js";
 import {
   getExistingHashes,
+  csharpBackendMatches,
+  recordCsharpBackend,
   removeScopedSymbolsForFiles,
   writeSymbols,
   writeDependencies,
@@ -238,6 +240,77 @@ const EXEC_OPTIONS = {
 };
 
 /**
+ * Only treat a known startup failure as unavailability. execFileSync also
+ * throws for a managed application's non-zero exit, timeout, and signals.
+ * The .NET host returns 0x80008096 (framework missing) or 0x80008083 (host
+ * library missing); POSIX exit statuses retain only the low byte. Require
+ * the corresponding host diagnostic as well, since managed code can return
+ * the same status. See dotnet/runtime docs/design/features/host-error-codes.md.
+ */
+function globalToolUnavailable(err: unknown): boolean {
+  if (!(err instanceof Error)) return false;
+  const { code, status, signal, stderr } = err as Error & {
+    code?: string;
+    status?: number | null;
+    signal?: string | null;
+    stderr?: string | Buffer;
+  };
+  if (signal) return false;
+  if (status == null && (code === "ENOENT" || code === "EACCES" || code === "ENOEXEC")) return true;
+  if (typeof status !== "number") return false;
+
+  const diagnostic = stderr?.toString() ?? "";
+  const frameworkMissing = status === 150 || (status >>> 0) === 0x80008096;
+  const hostMissing = status === 131 || (status >>> 0) === 0x80008083;
+  return (frameworkMissing && /^You must install or update \.NET to run this application\./m.test(diagnostic)) ||
+    (hostMissing && /^You must install \.NET to run this application\./m.test(diagnostic));
+}
+
+/**
+ * The Roslyn indexer could not be started: the global tool is missing or
+ * unavailable (e.g. its .NET runtime is not installed), and there is no monorepo
+ * source to fall back to. Thrown before anything is written to the index, so
+ * a caller in `auto` mode can safely fall back to tree-sitter.
+ */
+export class DotnetIndexerUnavailableError extends Error {
+  override name = "DotnetIndexerUnavailableError";
+}
+
+/** Ensure the selected SDK can build the net10.0 source indexer.
+ * Use the same cwd as dotnet run; global.json may constrain the real selection.
+ */
+function requireSourceSdk(cwd: string): void {
+  let version: string;
+  try {
+    version = execFileSync("dotnet", ["--version"], { encoding: "utf-8", timeout: 5000, cwd }).trim();
+  } catch (err) {
+    const failure = err as { status?: number | null; stderr?: string | Buffer; stdout?: string | Buffer; signal?: string | null };
+    const diagnostic = [failure.stderr, failure.stdout].map(value => value?.toString() ?? "").join("\n");
+    if (globalToolUnavailable(err) || (!failure.signal && typeof failure.status === "number" &&
+      /^\s*(?:No \.NET SDKs were found\.|A compatible \.NET SDK was not found\.)/m.test(diagnostic))) {
+      throw new DotnetIndexerUnavailableError("The Roslyn source indexer requires a .NET 10 or later SDK.", { cause: err });
+    }
+    throw err;
+  }
+
+  const match = /^(\d+)\.\d+\.\d+(?:[-+].*)?$/.exec(version);
+  if (!match) throw new Error(`Unexpected .NET SDK version output: ${version}`);
+  if (Number(match[1]) < 10) {
+    throw new DotnetIndexerUnavailableError(`The Roslyn source indexer requires a .NET 10 or later SDK; selected SDK is ${version}.`);
+  }
+}
+
+export function hasCompatibleSourceSdk(cwd: string): boolean {
+  try {
+    requireSourceSdk(cwd);
+    return true;
+  } catch (err) {
+    if (err instanceof DotnetIndexerUnavailableError) return false;
+    throw err;
+  }
+}
+
+/**
  * Run the .NET indexer, trying global tool first, then monorepo source.
  */
 function runDotnetIndexer(
@@ -255,6 +328,7 @@ function runDotnetIndexer(
     try {
       return execFileSync("arcbridge-dotnet-indexer", args, { ...EXEC_OPTIONS, cwd });
     } catch (err) {
+      if (!globalToolUnavailable(err)) throw err;
       globalToolError = err;
       logWarn("Global tool arcbridge-dotnet-indexer failed, trying monorepo source fallback", err);
     }
@@ -268,11 +342,14 @@ function runDotnetIndexer(
       "(`dotnet tool install -g arcbridge-dotnet-indexer`) or run from the ArcBridge monorepo.";
     if (globalToolError) {
       const msg = globalToolError instanceof Error ? globalToolError.message : String(globalToolError);
-      throw new Error(`${base} Global tool was found but failed: ${msg}`, { cause: globalToolError });
+      throw new DotnetIndexerUnavailableError(`${base} Global tool was found but failed: ${msg}`, {
+        cause: globalToolError,
+      });
     }
-    throw new Error(base);
+    throw new DotnetIndexerUnavailableError(base);
   }
 
+  requireSourceSdk(cwd);
   try {
     return execFileSync(
       "dotnet",
@@ -337,7 +414,9 @@ export function indexDotnetProjectRoslyn(
   // Get existing hashes for incremental indexing — keys are stored
   // (projectRoot-relative) paths; the tool compares against its own
   // solution-relative paths, so strip the prefix on the way in.
-  const existingHashes = getExistingHashes(db, service, "csharp");
+  const previousHashes = getExistingHashes(db, service, "csharp");
+  const sameBackend = csharpBackendMatches(db, service, "roslyn");
+  const existingHashes = sameBackend ? previousHashes : new Map<string, string>();
   const hashesJson = JSON.stringify(
     Object.fromEntries(
       [...existingHashes].map(([path, hash]) => [stripPrefix(path), hash]),
@@ -378,85 +457,90 @@ export function indexDotnetProjectRoslyn(
 
   // Remove stale symbols for changed + removed files (scoped by service +
   // language). Tool output is solution-relative — re-base to stored paths.
-  const filesToClean = [...output.changedFiles, ...output.removedFiles].map(addPrefix);
-  removeScopedSymbolsForFiles(db, filesToClean, service, "csharp");
+  return transaction(db, () => {
+    const filesToClean = sameBackend
+      ? [...output.changedFiles, ...output.removedFiles].map(addPrefix)
+      : [...previousHashes.keys()];
+    removeScopedSymbolsForFiles(db, filesToClean, service, "csharp");
 
-  // All symbols from all projects in the solution go under one service.
-  // In a typical .NET solution (MyApp.Api, MyApp.Domain, MyApp.Infrastructure),
-  // these are layers of the same service, not separate services.
-  // Agents can still filter by file_path prefix to scope to a specific layer.
-  const symbols: ExtractedSymbol[] = output.symbols.map((s) => ({
-    // The ID starts with the file path, so prefixing the whole string re-bases it
-    id: addPrefix(s.id),
-    name: s.name,
-    qualifiedName: s.qualifiedName,
-    kind: s.kind as ExtractedSymbol["kind"],
-    filePath: addPrefix(s.filePath),
-    startLine: s.startLine,
-    endLine: s.endLine,
-    startCol: s.startCol,
-    endCol: s.endCol,
-    signature: s.signature,
-    returnType: s.returnType,
-    docComment: s.docComment,
-    isExported: s.isExported,
-    isAsync: s.isAsync,
-    contentHash: s.contentHash,
-  }));
+    // All symbols from all projects in the solution go under one service.
+    // In a typical .NET solution (MyApp.Api, MyApp.Domain, MyApp.Infrastructure),
+    // these are layers of the same service, not separate services.
+    // Agents can still filter by file_path prefix to scope to a specific layer.
+    const symbols: ExtractedSymbol[] = output.symbols.map((s) => ({
+      // The ID starts with the file path, so prefixing the whole string re-bases it
+      id: addPrefix(s.id),
+      name: s.name,
+      qualifiedName: s.qualifiedName,
+      kind: s.kind as ExtractedSymbol["kind"],
+      filePath: addPrefix(s.filePath),
+      startLine: s.startLine,
+      endLine: s.endLine,
+      startCol: s.startCol,
+      endCol: s.endCol,
+      signature: s.signature,
+      returnType: s.returnType,
+      docComment: s.docComment,
+      isExported: s.isExported,
+      isAsync: s.isAsync,
+      contentHash: s.contentHash,
+    }));
 
-  writeSymbols(db, symbols, service, "csharp");
+    writeSymbols(db, symbols, service, "csharp");
 
-  // Write dependencies
-  const deps: ExtractedDependency[] = output.dependencies.map((d) => ({
-    sourceSymbolId: addPrefix(d.sourceSymbolId),
-    targetSymbolId: addPrefix(d.targetSymbolId),
-    kind: d.kind as ExtractedDependency["kind"],
-  }));
+    // Write dependencies
+    const deps: ExtractedDependency[] = output.dependencies.map((d) => ({
+      sourceSymbolId: addPrefix(d.sourceSymbolId),
+      targetSymbolId: addPrefix(d.targetSymbolId),
+      kind: d.kind as ExtractedDependency["kind"],
+    }));
 
-  // Clear existing deps for service and re-insert
-  db.prepare(
-    "DELETE FROM dependencies WHERE source_symbol IN (SELECT id FROM symbols WHERE service = ? AND language = 'csharp')",
-  ).run(service);
-  writeDependencies(db, deps);
+    // Clear existing deps for service and re-insert
+    db.prepare(
+      "DELETE FROM dependencies WHERE source_symbol IN (SELECT id FROM symbols WHERE service = ? AND language = 'csharp')",
+    ).run(service);
+    writeDependencies(db, deps);
 
-  // Clean up stale routes before inserting
-  db.prepare("DELETE FROM routes WHERE service = ?").run(service);
+    // Clean up stale routes before inserting
+    db.prepare("DELETE FROM routes WHERE service = ?").run(service);
 
-  // Write routes
-  if (output.routes.length > 0) {
-    const insertRoute = db.prepare(`
-      INSERT OR REPLACE INTO routes (id, route_path, kind, http_methods, has_auth, service, response_type)
-      VALUES (?, ?, ?, ?, ?, ?, ?)
-    `);
+    // Write routes
+    if (output.routes.length > 0) {
+      const insertRoute = db.prepare(`
+        INSERT OR REPLACE INTO routes (id, route_path, kind, http_methods, has_auth, service, response_type)
+        VALUES (?, ?, ?, ?, ?, ?, ?)
+      `);
 
-    transaction(db, () => {
-      for (const route of output.routes) {
-        // Scope route ID by service so different services with the same
-        // endpoint don't overwrite each other via INSERT OR REPLACE
-        insertRoute.run(
-          `${service}::${route.id}`,
-          route.routePath,
-          route.kind,
-          JSON.stringify(route.httpMethods),
-          route.hasAuth ? 1 : 0,
-          service,
-          // Unwrap here so both C# backends store the same shape: the resolver
-          // emits "Task<ActionResult<UserDto>>", the detector wants "UserDto".
-          route.responseType ? unwrapToTypeName(route.responseType) : null,
-        );
-      }
-    });
+      transaction(db, () => {
+        for (const route of output.routes) {
+          // Scope route ID by service so different services with the same
+          // endpoint don't overwrite each other via INSERT OR REPLACE
+          insertRoute.run(
+            `${service}::${route.id}`,
+            route.routePath,
+            route.kind,
+            JSON.stringify(route.httpMethods),
+            route.hasAuth ? 1 : 0,
+            service,
+            // Unwrap here so both C# backends store the same shape: the resolver
+            // emits "Task<ActionResult<UserDto>>", the detector wants "UserDto".
+            route.responseType ? unwrapToTypeName(route.responseType) : null,
+          );
+        }
+      });
 
-  }
+    }
 
-  return {
-    symbolsIndexed: output.symbols.length,
-    dependenciesIndexed: output.dependencies.length,
-    componentsAnalyzed: 0, // N/A for .NET
-    routesAnalyzed: output.routes.length,
-    filesProcessed: output.filesProcessed,
-    filesSkipped: output.filesSkipped,
-    filesRemoved: output.removedFiles.length,
-    durationMs: Date.now() - start,
-  };
+    recordCsharpBackend(db, service, "roslyn");
+    return {
+      symbolsIndexed: output.symbols.length,
+      dependenciesIndexed: output.dependencies.length,
+      componentsAnalyzed: 0, // N/A for .NET
+      routesAnalyzed: output.routes.length,
+      filesProcessed: output.filesProcessed,
+      filesSkipped: output.filesSkipped,
+      filesRemoved: output.removedFiles.length,
+      durationMs: Date.now() - start,
+    };
+  });
 }

@@ -8,6 +8,8 @@ import type { ExtractedDependency } from "../dependency-extractor.js";
 import { hashContent } from "../content-hash.js";
 import {
   getExistingHashes,
+  csharpBackendMatches,
+  recordCsharpBackend,
   removeScopedSymbolsForFiles,
   writeSymbols,
   writeDependencies,
@@ -76,7 +78,9 @@ export async function indexCSharpTreeSitter(
   });
 
   // 2. Read all files once, hash, and parse — cache for reuse across phases
-  const existingHashes = getExistingHashes(db, service, "csharp");
+  const previousHashes = getExistingHashes(db, service, "csharp");
+  const sameBackend = csharpBackendMatches(db, service, "tree-sitter");
+  const existingHashes = sameBackend ? previousHashes : new Map<string, string>();
   const currentPaths = new Set<string>();
   const fileCache = new Map<string, { content: string; tree: ReturnType<typeof parseCSharp> }>();
 
@@ -104,91 +108,94 @@ export async function indexCSharpTreeSitter(
 
   // 3. Find removed files
   const removed: string[] = [];
-  for (const existingPath of existingHashes.keys()) {
+  for (const existingPath of previousHashes.keys()) {
     if (!currentPaths.has(existingPath)) {
       removed.push(existingPath);
     }
   }
 
-  // 4. Remove stale symbols for changed + removed files
-  // 4. Remove stale symbols for changed + removed files (scoped by service + language)
-  const filesToClean = [...removed, ...changedFiles];
-  removeScopedSymbolsForFiles(db, filesToClean, service, "csharp");
+  // 4. Replace this backend scope atomically, recording provenance only on success.
+  return transaction(db, () => {
+    // Remove stale symbols for changed + removed files (scoped by service + language)
+    const filesToClean = [...removed, ...changedFiles];
+    removeScopedSymbolsForFiles(db, filesToClean, service, "csharp");
 
-  // 5. Extract symbols from changed files
-  const allNewSymbols: ExtractedSymbol[] = [];
-  for (const relPath of changedFiles) {
-    const cached = fileCache.get(relPath);
-    if (!cached) continue;
-    const symbols = extractCSharpSymbols(cached.tree, relPath, cached.content);
-    allNewSymbols.push(...symbols);
-  }
+    // 5. Extract symbols from changed files
+    const allNewSymbols: ExtractedSymbol[] = [];
+    for (const relPath of changedFiles) {
+      const cached = fileCache.get(relPath);
+      if (!cached) continue;
+      const symbols = extractCSharpSymbols(cached.tree, relPath, cached.content);
+      allNewSymbols.push(...symbols);
+    }
 
-  // 6. Write symbols to DB
-  writeSymbols(db, allNewSymbols, service, "csharp");
+    // 6. Write symbols to DB
+    writeSymbols(db, allNewSymbols, service, "csharp");
 
-  // 7. Build symbol lookup from C# symbols in this service
-  const allDbSymbols = db
-    .prepare("SELECT id, file_path as filePath, name, kind, start_line as startLine, end_line as endLine FROM symbols WHERE service = ? AND language = 'csharp'")
-    .all(service) as SymbolForDeps[];
+    // 7. Build symbol lookup from C# symbols in this service
+    const allDbSymbols = db
+      .prepare("SELECT id, file_path as filePath, name, kind, start_line as startLine, end_line as endLine FROM symbols WHERE service = ? AND language = 'csharp'")
+      .all(service) as SymbolForDeps[];
 
-  const symbolLookup = buildCSharpSymbolLookup(allDbSymbols);
+    const symbolLookup = buildCSharpSymbolLookup(allDbSymbols);
 
-  // 8. Extract dependencies from ALL files (cross-file deps need full context)
-  const allDeps: ExtractedDependency[] = [];
-  for (const [relPath, cached] of fileCache) {
-    const fileDeps = extractCSharpDependencies(cached.tree, relPath, allDbSymbols, symbolLookup);
-    allDeps.push(...fileDeps);
-  }
+    // 8. Extract dependencies from ALL files (cross-file deps need full context)
+    const allDeps: ExtractedDependency[] = [];
+    for (const [relPath, cached] of fileCache) {
+      const fileDeps = extractCSharpDependencies(cached.tree, relPath, allDbSymbols, symbolLookup);
+      allDeps.push(...fileDeps);
+    }
 
-  // Clear deps for service and re-insert
-  db.prepare(
-    "DELETE FROM dependencies WHERE source_symbol IN (SELECT id FROM symbols WHERE service = ? AND language = 'csharp')",
-  ).run(service);
-  writeDependencies(db, allDeps);
+    // Clear deps for service and re-insert
+    db.prepare(
+      "DELETE FROM dependencies WHERE source_symbol IN (SELECT id FROM symbols WHERE service = ? AND language = 'csharp')",
+    ).run(service);
+    writeDependencies(db, allDeps);
 
-  // 9. Extract routes from ALL files
-  const allRoutes: CSharpRoute[] = [];
-  for (const [relPath, cached] of fileCache) {
-    const routes = extractCSharpRoutes(cached.tree, relPath);
-    allRoutes.push(...routes);
-  }
+    // 9. Extract routes from ALL files
+    const allRoutes: CSharpRoute[] = [];
+    for (const [relPath, cached] of fileCache) {
+      const routes = extractCSharpRoutes(cached.tree, relPath);
+      allRoutes.push(...routes);
+    }
 
-  // Clean up stale routes before inserting
-  db.prepare("DELETE FROM routes WHERE service = ?").run(service);
+    // Clean up stale routes before inserting
+    db.prepare("DELETE FROM routes WHERE service = ?").run(service);
 
-  if (allRoutes.length > 0) {
-    const insertRoute = db.prepare(`
-      INSERT OR REPLACE INTO routes (id, route_path, kind, http_methods, has_auth, service, response_type)
-      VALUES (?, ?, ?, ?, ?, ?, ?)
-    `);
+    if (allRoutes.length > 0) {
+      const insertRoute = db.prepare(`
+        INSERT OR REPLACE INTO routes (id, route_path, kind, http_methods, has_auth, service, response_type)
+        VALUES (?, ?, ?, ?, ?, ?, ?)
+      `);
 
-    transaction(db, () => {
-      for (const route of allRoutes) {
-        // Scope route ID by service so different services with the same
-        // endpoint don't overwrite each other via INSERT OR REPLACE
-        insertRoute.run(
-          `${service}::${route.id}`,
-          route.routePath,
-          route.kind,
-          JSON.stringify(route.httpMethods),
-          route.hasAuth ? 1 : 0,
-          service,
-          route.responseType ?? null,
-        );
-      }
-    });
+      transaction(db, () => {
+        for (const route of allRoutes) {
+          // Scope route ID by service so different services with the same
+          // endpoint don't overwrite each other via INSERT OR REPLACE
+          insertRoute.run(
+            `${service}::${route.id}`,
+            route.routePath,
+            route.kind,
+            JSON.stringify(route.httpMethods),
+            route.hasAuth ? 1 : 0,
+            service,
+            route.responseType ?? null,
+          );
+        }
+      });
 
-  }
+    }
 
-  return {
-    symbolsIndexed: allNewSymbols.length,
-    dependenciesIndexed: allDeps.length,
-    componentsAnalyzed: 0,
-    routesAnalyzed: allRoutes.length,
-    filesProcessed: changedFiles.length,
-    filesSkipped,
-    filesRemoved: removed.length,
-    durationMs: Date.now() - start,
-  };
+    recordCsharpBackend(db, service, "tree-sitter");
+    return {
+      symbolsIndexed: allNewSymbols.length,
+      dependenciesIndexed: allDeps.length,
+      componentsAnalyzed: 0,
+      routesAnalyzed: allRoutes.length,
+      filesProcessed: changedFiles.length,
+      filesSkipped,
+      filesRemoved: removed.length,
+      durationMs: Date.now() - start,
+    };
+  });
 }
