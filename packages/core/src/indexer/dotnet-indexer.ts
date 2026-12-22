@@ -238,8 +238,35 @@ const EXEC_OPTIONS = {
 };
 
 /**
- * The Roslyn indexer could not be run at all: the global tool is missing or
- * failed (e.g. its .NET runtime is not installed), and there is no monorepo
+ * Only treat a known startup failure as unavailability. execFileSync also
+ * throws for a managed application's non-zero exit, timeout, and signals.
+ * The .NET host returns 0x80008096 (framework missing) or 0x80008083 (host
+ * library missing); POSIX exit statuses retain only the low byte. Require
+ * the corresponding host diagnostic as well, since managed code can return
+ * the same status. See dotnet/runtime docs/design/features/host-error-codes.md.
+ */
+function globalToolUnavailable(err: unknown): boolean {
+  if (!(err instanceof Error)) return false;
+  const { code, status, signal, stderr } = err as Error & {
+    code?: string;
+    status?: number | null;
+    signal?: string | null;
+    stderr?: string | Buffer;
+  };
+  if (signal) return false;
+  if (status == null && (code === "ENOENT" || code === "EACCES" || code === "ENOEXEC")) return true;
+  if (typeof status !== "number") return false;
+
+  const diagnostic = stderr?.toString() ?? "";
+  const frameworkMissing = status === 150 || (status >>> 0) === 0x80008096;
+  const hostMissing = status === 131 || (status >>> 0) === 0x80008083;
+  return (frameworkMissing && /^You must install or update \.NET to run this application\./m.test(diagnostic)) ||
+    (hostMissing && /^You must install \.NET to run this application\./m.test(diagnostic));
+}
+
+/**
+ * The Roslyn indexer could not be started: the global tool is missing or
+ * unavailable (e.g. its .NET runtime is not installed), and there is no monorepo
  * source to fall back to. Thrown before anything is written to the index, so
  * a caller in `auto` mode can safely fall back to tree-sitter.
  */
@@ -265,6 +292,7 @@ function runDotnetIndexer(
     try {
       return execFileSync("arcbridge-dotnet-indexer", args, { ...EXEC_OPTIONS, cwd });
     } catch (err) {
+      if (!globalToolUnavailable(err)) throw err;
       globalToolError = err;
       logWarn("Global tool arcbridge-dotnet-indexer failed, trying monorepo source fallback", err);
     }
