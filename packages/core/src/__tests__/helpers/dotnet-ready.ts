@@ -63,7 +63,7 @@ function notReadyReason(testDir: string): string | null {
   if (!existsSync(indexerProject)) return `${indexerProject} does not exist`;
 
   // Built by the global setup. Debug is what `dotnet build` produces by default.
-  const dll = resolve(testDir, "../../../dotnet-indexer/bin/Debug/net8.0/ArcBridge.DotnetIndexer.dll");
+  const dll = resolve(testDir, "../../../dotnet-indexer/bin/Debug/net10.0/ArcBridge.DotnetIndexer.dll");
   if (!existsSync(dll)) return `${dll} was not built (see the global setup warning above)`;
 
   return null;

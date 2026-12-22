@@ -8,6 +8,8 @@ Roslyn-based C# indexer for [ArcBridge](https://github.com/bifteki-crew/arcbridg
 dotnet tool install -g arcbridge-dotnet-indexer
 ```
 
+Requires the .NET 10 SDK or newer. The projects it analyzes can target older frameworks (net8.0, net9.0, ...).
+
 ## What it does
 
 This is the advanced C# indexing backend for ArcBridge. It uses the Roslyn compiler platform to extract:

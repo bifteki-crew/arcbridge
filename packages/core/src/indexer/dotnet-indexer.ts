@@ -238,6 +238,16 @@ const EXEC_OPTIONS = {
 };
 
 /**
+ * The Roslyn indexer could not be run at all: the global tool is missing or
+ * failed (e.g. its .NET runtime is not installed), and there is no monorepo
+ * source to fall back to. Thrown before anything is written to the index, so
+ * a caller in `auto` mode can safely fall back to tree-sitter.
+ */
+export class DotnetIndexerUnavailableError extends Error {
+  override name = "DotnetIndexerUnavailableError";
+}
+
+/**
  * Run the .NET indexer, trying global tool first, then monorepo source.
  */
 function runDotnetIndexer(
@@ -268,9 +278,11 @@ function runDotnetIndexer(
       "(`dotnet tool install -g arcbridge-dotnet-indexer`) or run from the ArcBridge monorepo.";
     if (globalToolError) {
       const msg = globalToolError instanceof Error ? globalToolError.message : String(globalToolError);
-      throw new Error(`${base} Global tool was found but failed: ${msg}`, { cause: globalToolError });
+      throw new DotnetIndexerUnavailableError(`${base} Global tool was found but failed: ${msg}`, {
+        cause: globalToolError,
+      });
     }
-    throw new Error(base);
+    throw new DotnetIndexerUnavailableError(base);
   }
 
   try {

@@ -56,11 +56,11 @@ static async Task<int> RunAsync(string[] args)
         using var workspace = MSBuildWorkspace.Create();
 
         // Suppress MSBuild warnings on stderr to keep stdout clean for JSON
-        workspace.WorkspaceFailed += (_, e) =>
+        using var workspaceFailedHandler = workspace.RegisterWorkspaceFailedHandler(e =>
         {
             if (e.Diagnostic.Kind == Microsoft.CodeAnalysis.WorkspaceDiagnosticKind.Failure)
                 Console.Error.WriteLine($"Workspace: {e.Diagnostic.Message}");
-        };
+        });
 
         Microsoft.CodeAnalysis.Solution solution;
 
