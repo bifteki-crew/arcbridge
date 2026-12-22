@@ -1,7 +1,6 @@
 import ts from "typescript";
 import { relative, join } from "node:path";
 import { existsSync, readFileSync } from "node:fs";
-import { execFileSync } from "node:child_process";
 import YAML from "yaml";
 import type { Database } from "../db/connection.js";
 import { transaction } from "../db/connection.js";
@@ -25,6 +24,7 @@ import {
   indexDotnetProjectRoslyn,
   findDotnetProject,
   hasIndexerProject,
+  hasCompatibleSourceSdk,
   hasGlobalTool,
   DotnetIndexerUnavailableError,
 } from "./dotnet-indexer.js";
@@ -405,16 +405,8 @@ export function resolveCSharpBackendChoice(
   }
 
   // Global tool not found — check if dotnet CLI + monorepo indexer project are available
-  if (hasIndexerProject()) {
-    try {
-      execFileSync("dotnet", ["--version"], {
-        encoding: "utf-8",
-        timeout: 5000,
-      });
-      return { backend: "roslyn", explicit: false };
-    } catch {
-      // .NET SDK not available
-    }
+  if (hasIndexerProject() && hasCompatibleSourceSdk(projectRoot)) {
+    return { backend: "roslyn", explicit: false };
   }
 
   return { backend: "tree-sitter", explicit: false };

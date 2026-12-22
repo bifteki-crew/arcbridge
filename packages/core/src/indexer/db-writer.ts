@@ -162,3 +162,17 @@ export function writeDependencies(
   });
 
 }
+
+/** Content hashes are only reusable by the C# backend that produced the rows.
+ * Older databases have no provenance: rebuild their C# scope once.
+ */
+export function csharpBackendMatches(db: Database, service: string, backend: "roslyn" | "tree-sitter"): boolean {
+  const row = db.prepare("SELECT value FROM arcbridge_meta WHERE key = ?")
+    .get(`csharp_backend:${service}`) as { value: string } | undefined;
+  return row?.value === backend;
+}
+
+export function recordCsharpBackend(db: Database, service: string, backend: "roslyn" | "tree-sitter"): void {
+  db.prepare("INSERT OR REPLACE INTO arcbridge_meta (key, value) VALUES (?, ?)")
+    .run(`csharp_backend:${service}`, backend);
+}
