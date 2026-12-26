@@ -31,6 +31,12 @@ export default tseslint.config(
       // vitest.config.ts rather than by any package's tsconfig project.
       "**/vitest.global-setup.ts",
       "packages/bench/corpus/",
+      // Indexer test fixtures, same category as the bench corpus: sample user
+      // code the tests read as input. They keep realistic patterns such as the
+      // classic `import React from "react"`, which typescript-eslint 8.77 (not
+      // 8.58) flags as unused under jsx: react-jsx. "Fixing" them would change what
+      // the indexer is tested against.
+      "packages/*/src/__tests__/fixtures/",
     ],
   },
 );
