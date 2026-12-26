@@ -112,6 +112,24 @@ export function pickSolutionFile(entries: readonly string[]): string | null {
   );
 }
 
+const warnedBothFormats = new Set<string>();
+
+/**
+ * `dotnet sln migrate` writes the .slnx but leaves the .sln behind. If the user
+ * then edits only the .slnx, we would keep reading the stale .sln, so say so
+ * (once per directory per process: discovery runs several times per command).
+ */
+function warnIfBothSolutionFormats(projectRoot: string, entries: readonly string[], chosen: string): void {
+  if (!chosen.toLowerCase().endsWith(".sln")) return;
+  const slnx = entries.find((e) => e.toLowerCase().endsWith(".slnx"));
+  if (!slnx || warnedBothFormats.has(projectRoot)) return;
+  warnedBothFormats.add(projectRoot);
+  logWarn(
+    `Both ${chosen} and ${slnx} found in ${projectRoot}; using ${chosen}. ` +
+      `If you migrated to .slnx, delete ${chosen} so ArcBridge reads the solution you maintain`,
+  );
+}
+
 /**
  * Find a solution (.sln/.slnx) or .csproj in the project root.
  * Prefers a solution if present, falls back to .csproj.
@@ -120,7 +138,10 @@ export function findDotnetProject(projectRoot: string): string | null {
   try {
     const entries = readdirSync(projectRoot);
     const solution = pickSolutionFile(entries);
-    if (solution) return join(projectRoot, solution);
+    if (solution) {
+      warnIfBothSolutionFormats(projectRoot, entries, solution);
+      return join(projectRoot, solution);
+    }
     const csproj = entries.find((e) => e.endsWith(".csproj"));
     if (csproj) return join(projectRoot, csproj);
     return null;
@@ -165,14 +186,26 @@ const XML_ENTITIES: Record<string, string> = {
 };
 
 function decodeXmlAttribute(value: string): string {
-  return value.replace(/&(amp|lt|gt|quot|apos);/g, (_, name: string) => XML_ENTITIES[name]!);
+  return value.replace(/&(?:(amp|lt|gt|quot|apos)|#(\d+)|#x([0-9a-f]+));/gi, (whole, name?: string, dec?: string, hex?: string) => {
+    if (name) return XML_ENTITIES[name.toLowerCase()] ?? whole;
+    const code = dec !== undefined ? Number(dec) : Number.parseInt(hex!, 16);
+    return code > 0 && code <= 0x10ffff ? String.fromCodePoint(code) : whole;
+  });
+}
+
+/** Value of attribute `name` in a tag's attribute text, decoded; undefined if absent. */
+function readXmlAttribute(attributes: string, name: string): string | undefined {
+  const match = new RegExp(`(?:^|\\s)${name}\\s*=\\s*(?:"([^"]*)"|'([^']*)')`).exec(attributes);
+  return match ? decodeXmlAttribute(match[1] ?? match[2] ?? "") : undefined;
 }
 
 /**
  * XML .slnx: `<Project Path="src/Api/Api.csproj" />`, optionally nested in
  * `<Folder>` elements and carrying other attributes (Type, Id, DisplayName)
- * in any order. A project's name is its file name; `.slnx` has no separate
- * display name for it. Only .csproj entries are returned, matching .sln.
+ * in any order. A project's name is its optional `DisplayName`, else its file
+ * name. Note `dotnet sln migrate` (SDK 10.0.2xx) drops a .sln display name
+ * that differs from the file name, so a migrated project may be renamed.
+ * Only .csproj entries are returned, matching .sln.
  */
 function readSlnxEntries(content: string): SolutionEntry[] {
   const entries: SolutionEntry[] = [];
@@ -180,11 +213,12 @@ function readSlnxEntries(content: string): SolutionEntry[] {
   const tagPattern = /<Project\b([^>]*)>/g;
   let tag: RegExpExecArray | null;
   while ((tag = tagPattern.exec(withoutComments)) !== null) {
-    const attr = /(?:^|\s)Path\s*=\s*(?:"([^"]*)"|'([^']*)')/.exec(tag[1]);
-    if (!attr) continue;
-    const relativePath = decodeXmlAttribute(attr[1] ?? attr[2] ?? "").replace(/\\/g, "/");
+    const path = readXmlAttribute(tag[1], "Path");
+    if (path === undefined) continue;
+    const relativePath = path.replace(/\\/g, "/");
     if (!relativePath.toLowerCase().endsWith(".csproj")) continue;
-    entries.push({ name: basename(relativePath, extname(relativePath)), relativePath });
+    const displayName = readXmlAttribute(tag[1], "DisplayName")?.trim();
+    entries.push({ name: displayName || basename(relativePath, extname(relativePath)), relativePath });
   }
   return entries;
 }

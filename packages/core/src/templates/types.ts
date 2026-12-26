@@ -5,7 +5,7 @@ export interface InitProjectInput {
   quality_priorities: string[];
   platforms: string[];
   projectRoot?: string;
-  /** For multi-project .NET solutions: services discovered from .sln */
+  /** For multi-project .NET solutions: services discovered from the .sln/.slnx */
   dotnetServices?: Array<{ name: string; path: string }>;
 }
 
