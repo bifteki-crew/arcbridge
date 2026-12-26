@@ -1,11 +1,12 @@
 import { describe, it, expect, beforeAll, afterAll } from "vitest";
 import { resolve, join } from "node:path";
-import { readFileSync } from "node:fs";
+import { cpSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import type { Database } from "../db/connection.js";
 import { openMemoryDatabase } from "../db/connection.js";
 import { initializeSchema } from "../db/schema.js";
 import { indexProject, detectProjectLanguage, discoverDotnetServices } from "../indexer/index.js";
-import { parseSolutionProjects } from "../indexer/dotnet-indexer.js";
+import { parseSolutionProjects, indexDotnetProjectRoslyn } from "../indexer/dotnet-indexer.js";
 import { hashContent } from "../indexer/content-hash.js";
 import { dotnetReady } from "./helpers/dotnet-ready.js";
 
@@ -270,6 +271,36 @@ describeIfDotnet("dotnet indexer", { timeout: 30_000 }, () => {
     expect(projects[0].name).toBe("TestApi");
     expect(projects[0].isTestProject).toBe(false);
   });
+
+  it("auto-detects and indexes a .slnx solution exactly like the .sln", () => {
+    // .slnx is what the .NET 10 SDK creates by default. Work on a temp copy of
+    // the fixture holding ONLY a .slnx, so findDotnetProject has to pick it and
+    // nothing is ever written into the tracked fixture folder.
+    const copy = mkdtempSync(join(tmpdir(), "arcbridge-slnx-roslyn-"));
+    const viaSlnx = openMemoryDatabase();
+    const viaSln = openMemoryDatabase();
+    try {
+      cpSync(FIXTURE_DIR, copy, { recursive: true });
+      rmSync(join(copy, "TestApi.sln"));
+      writeFileSync(join(copy, "TestApi.slnx"), '<Solution>\n  <Project Path="TestApi.csproj" />\n</Solution>\n', "utf-8");
+      initializeSchema(viaSlnx);
+      initializeSchema(viaSln);
+
+      const slnx = indexDotnetProjectRoslyn(viaSlnx, { projectRoot: copy });
+      const sln = indexDotnetProjectRoslyn(viaSln, { projectRoot: FIXTURE_DIR });
+
+      expect(slnx.symbolsIndexed).toBeGreaterThan(0);
+      const ids = (d: Database, table: "symbols" | "routes") =>
+        (d.prepare(`SELECT id FROM ${table} ORDER BY id`).all() as { id: string }[]).map((r) => r.id);
+      expect(ids(viaSlnx, "symbols")).toEqual(ids(viaSln, "symbols"));
+      expect(ids(viaSlnx, "routes")).toEqual(ids(viaSln, "routes"));
+      expect(slnx.routesAnalyzed).toBe(sln.routesAnalyzed);
+    } finally {
+      viaSlnx.close();
+      viaSln.close();
+      rmSync(copy, { recursive: true, force: true });
+    }
+  }, 120_000);
 
   it("indexes NuGet package dependencies from .csproj", async () => {
     const deps = db

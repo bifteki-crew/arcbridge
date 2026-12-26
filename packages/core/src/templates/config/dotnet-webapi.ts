@@ -2,7 +2,7 @@ import type { ArcBridgeConfig } from "../../schemas/config.js";
 import type { InitProjectInput } from "../types.js";
 
 export function configTemplate(input: InitProjectInput): ArcBridgeConfig {
-  // Use discovered services from .sln, or default single service
+  // Use discovered services from the solution (.sln/.slnx), or default single service
   const services = input.dotnetServices && input.dotnetServices.length > 0
     ? input.dotnetServices.map((s) => ({
         name: s.name.toLowerCase().replace(/[^a-z0-9-]/g, "-"),

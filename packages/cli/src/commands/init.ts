@@ -9,6 +9,8 @@ import {
   generateSyncFiles,
   indexConfiguredProject,
   discoverDotnetServices,
+  pickSolutionFile,
+  solutionName,
   type InitProjectInput,
   readBlockSummaries,
 } from "@arcbridge/core";
@@ -28,7 +30,7 @@ interface DetectedInfo {
   template: ProjectTemplate;
   nameSource: string;
   templateSource: string;
-  /** For .sln-based projects: services discovered from solution */
+  /** For solution-based (.sln/.slnx) projects: services discovered from solution */
   dotnetServices?: Array<{ name: string; path: string; csprojPath: string; isTestProject: boolean }>;
 }
 
@@ -102,11 +104,12 @@ function detectProjectInfo(projectRoot: string): DetectedInfo {
     return { name, template, nameSource, templateSource };
   }
 
-  // Check for .NET solution (multi-project)
-  const slnFile = entries.find((e) => e.endsWith(".sln"));
+  // Check for .NET solution (multi-project): classic .sln or the .NET 10
+  // default .slnx, whose projects usually live in subfolders
+  const slnFile = pickSolutionFile(entries);
   if (slnFile) {
-    name = slnFile.replace(".sln", "");
-    nameSource = ".sln file";
+    name = solutionName(slnFile);
+    nameSource = `${slnFile.slice(slnFile.lastIndexOf("."))} file`;
     template = "dotnet-webapi";
     templateSource = `detected (${slnFile} found)`;
     const dotnetServices = discoverDotnetServices(projectRoot);
