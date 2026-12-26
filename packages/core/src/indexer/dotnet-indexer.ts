@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process";
-import { resolve, join, dirname, relative, basename, sep, isAbsolute } from "node:path";
+import { resolve, join, dirname, relative, basename, extname, sep, isAbsolute } from "node:path";
 import { readdirSync, readFileSync, existsSync, accessSync, constants } from "node:fs";
 import { fileURLToPath } from "node:url";
 import type { Database } from "../db/connection.js";
@@ -21,7 +21,7 @@ export interface DotnetIndexerOptions {
   /** Path basis: stored file_paths (and thus symbol IDs) are relative to this. */
   projectRoot: string;
   service?: string;
-  /** Explicit path to .csproj or .sln. If omitted, auto-detected from scanRoot/projectRoot. */
+  /** Explicit path to .csproj, .sln or .slnx. If omitted, auto-detected from scanRoot/projectRoot. */
   csprojPath?: string;
   /**
    * Directory to look for the .sln/.csproj in (a service's subdirectory in a
@@ -87,20 +87,45 @@ interface DotnetIndexerOutput {
   durationMs: number;
 }
 
+/** True for a solution file in either format: classic `.sln` or XML `.slnx`. */
+export function isSolutionFile(fileName: string): boolean {
+  const lower = fileName.toLowerCase();
+  return lower.endsWith(".sln") || lower.endsWith(".slnx");
+}
+
+/** Solution name without its extension (`Shop.slnx` → `Shop`). */
+export function solutionName(fileName: string): string {
+  return basename(fileName).replace(/\.slnx?$/i, "");
+}
+
 /**
- * Find .sln or .csproj in the project root.
- * Prefers .sln if present, falls back to .csproj.
+ * Pick the solution file among directory entries, or null.
+ * `.slnx` is the .NET 10 SDK's default (`dotnet new sln`). If both formats are
+ * present (e.g. mid `dotnet sln migrate`), `.sln` wins so existing setups keep
+ * indexing exactly what they did; `dotnet build` itself refuses that layout.
+ */
+export function pickSolutionFile(entries: readonly string[]): string | null {
+  return (
+    entries.find((e) => e.toLowerCase().endsWith(".sln")) ??
+    entries.find((e) => e.toLowerCase().endsWith(".slnx")) ??
+    null
+  );
+}
+
+/**
+ * Find a solution (.sln/.slnx) or .csproj in the project root.
+ * Prefers a solution if present, falls back to .csproj.
  */
 export function findDotnetProject(projectRoot: string): string | null {
   try {
     const entries = readdirSync(projectRoot);
-    const sln = entries.find((e) => e.endsWith(".sln"));
-    if (sln) return join(projectRoot, sln);
+    const solution = pickSolutionFile(entries);
+    if (solution) return join(projectRoot, solution);
     const csproj = entries.find((e) => e.endsWith(".csproj"));
     if (csproj) return join(projectRoot, csproj);
     return null;
   } catch (err) {
-    logWarn(`Could not scan ${projectRoot} for .sln/.csproj`, err);
+    logWarn(`Could not scan ${projectRoot} for .sln/.slnx/.csproj`, err);
     return null;
   }
 }
@@ -117,23 +142,68 @@ export interface DotnetProjectInfo {
   isTestProject: boolean;
 }
 
+/** A project reference read from a solution file, before resolving it on disk. */
+interface SolutionEntry {
+  name: string;
+  /** Path to the .csproj relative to the solution directory, forward slashes. */
+  relativePath: string;
+}
+
+/** Classic .sln: `Project("{type}") = "Name", "Path\To\Project.csproj", "{guid}"`. */
+function readSlnEntries(content: string): SolutionEntry[] {
+  const entries: SolutionEntry[] = [];
+  const projectPattern = /Project\("\{[^}]+\}"\)\s*=\s*"([^"]+)",\s*"([^"]+\.csproj)"/g;
+  let match: RegExpExecArray | null;
+  while ((match = projectPattern.exec(content)) !== null) {
+    entries.push({ name: match[1], relativePath: match[2].replace(/\\/g, "/") });
+  }
+  return entries;
+}
+
+const XML_ENTITIES: Record<string, string> = {
+  amp: "&", lt: "<", gt: ">", quot: '"', apos: "'",
+};
+
+function decodeXmlAttribute(value: string): string {
+  return value.replace(/&(amp|lt|gt|quot|apos);/g, (_, name: string) => XML_ENTITIES[name]!);
+}
+
 /**
- * Parse a .sln file to discover all .csproj projects.
- * Returns project info for each non-test project found.
+ * XML .slnx: `<Project Path="src/Api/Api.csproj" />`, optionally nested in
+ * `<Folder>` elements and carrying other attributes (Type, Id, DisplayName)
+ * in any order. A project's name is its file name; `.slnx` has no separate
+ * display name for it. Only .csproj entries are returned, matching .sln.
+ */
+function readSlnxEntries(content: string): SolutionEntry[] {
+  const entries: SolutionEntry[] = [];
+  const withoutComments = content.replace(/<!--[\s\S]*?-->/g, "");
+  const tagPattern = /<Project\b([^>]*)>/g;
+  let tag: RegExpExecArray | null;
+  while ((tag = tagPattern.exec(withoutComments)) !== null) {
+    const attr = /(?:^|\s)Path\s*=\s*(?:"([^"]*)"|'([^']*)')/.exec(tag[1]);
+    if (!attr) continue;
+    const relativePath = decodeXmlAttribute(attr[1] ?? attr[2] ?? "").replace(/\\/g, "/");
+    if (!relativePath.toLowerCase().endsWith(".csproj")) continue;
+    entries.push({ name: basename(relativePath, extname(relativePath)), relativePath });
+  }
+  return entries;
+}
+
+/**
+ * Parse a solution file (.sln or .slnx) to discover all .csproj projects.
+ * Returns project info for every project that exists on disk; test projects
+ * are flagged, not dropped.
  */
 export function parseSolutionProjects(slnPath: string): DotnetProjectInfo[] {
   const content = readFileSync(slnPath, "utf-8");
   const slnDir = dirname(slnPath);
   const projects: DotnetProjectInfo[] = [];
+  const entries = slnPath.toLowerCase().endsWith(".slnx")
+    ? readSlnxEntries(content)
+    : readSlnEntries(content);
 
-  // Match Project("{...}") = "Name", "Path\To\Project.csproj", "{...}"
-  const projectPattern = /Project\("\{[^}]+\}"\)\s*=\s*"([^"]+)",\s*"([^"]+\.csproj)"/g;
-  let match: RegExpExecArray | null;
-
-  while ((match = projectPattern.exec(content)) !== null) {
-    const name = match[1];
-    const relativeCsprojPath = match[2].replace(/\\/g, "/");
-    const fullCsprojPath = resolve(join(slnDir, relativeCsprojPath));
+  for (const { name, relativePath } of entries) {
+    const fullCsprojPath = resolve(join(slnDir, relativePath));
 
     if (!existsSync(fullCsprojPath)) continue;
 
@@ -161,7 +231,7 @@ export function parseSolutionProjects(slnPath: string): DotnetProjectInfo[] {
  */
 export function discoverDotnetServices(projectRoot: string): DotnetProjectInfo[] {
   const slnPath = findDotnetProject(projectRoot);
-  if (!slnPath || !slnPath.endsWith(".sln")) {
+  if (!slnPath || !isSolutionFile(slnPath)) {
     // Single .csproj — return one project
     const csproj = slnPath;
     if (!csproj) return [];
@@ -389,7 +459,7 @@ export function indexDotnetProjectRoslyn(
   const dotnetProject = options.csprojPath ?? findDotnetProject(scanRoot);
   if (!dotnetProject) {
     throw new Error(
-      "No .sln or .csproj file found in project root. " +
+      "No .sln, .slnx or .csproj file found in project root. " +
       "The .NET indexer requires a project or solution file.",
     );
   }

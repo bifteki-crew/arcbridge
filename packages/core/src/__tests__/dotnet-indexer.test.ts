@@ -1,11 +1,11 @@
 import { describe, it, expect, beforeAll, afterAll } from "vitest";
 import { resolve, join } from "node:path";
-import { readFileSync } from "node:fs";
+import { readFileSync, rmSync, writeFileSync } from "node:fs";
 import type { Database } from "../db/connection.js";
 import { openMemoryDatabase } from "../db/connection.js";
 import { initializeSchema } from "../db/schema.js";
 import { indexProject, detectProjectLanguage, discoverDotnetServices } from "../indexer/index.js";
-import { parseSolutionProjects } from "../indexer/dotnet-indexer.js";
+import { parseSolutionProjects, indexDotnetProjectRoslyn } from "../indexer/dotnet-indexer.js";
 import { hashContent } from "../indexer/content-hash.js";
 import { dotnetReady } from "./helpers/dotnet-ready.js";
 
@@ -270,6 +270,38 @@ describeIfDotnet("dotnet indexer", { timeout: 30_000 }, () => {
     expect(projects[0].name).toBe("TestApi");
     expect(projects[0].isTestProject).toBe(false);
   });
+
+  it("indexes through a .slnx solution exactly as through the .sln", () => {
+    // .slnx is what the .NET 10 SDK creates by default. Written next to the
+    // fixture's .sln only for this test (two solution files in one folder is
+    // not a layout to keep: `dotnet build` refuses it), and removed after.
+    const slnxPath = join(FIXTURE_DIR, `arcbridge-test-${process.pid}.slnx`);
+    writeFileSync(slnxPath, '<Solution>\n  <Project Path="TestApi.csproj" />\n</Solution>\n', "utf-8");
+    const viaSlnx = openMemoryDatabase();
+    const viaSln = openMemoryDatabase();
+    try {
+      initializeSchema(viaSlnx);
+      initializeSchema(viaSln);
+      const slnx = indexDotnetProjectRoslyn(viaSlnx, { projectRoot: FIXTURE_DIR, csprojPath: slnxPath });
+      const sln = indexDotnetProjectRoslyn(viaSln, {
+        projectRoot: FIXTURE_DIR,
+        csprojPath: join(FIXTURE_DIR, "TestApi.sln"),
+      });
+
+      expect(slnx.symbolsIndexed).toBeGreaterThan(0);
+      const ids = (d: Database) =>
+        (d.prepare("SELECT id FROM symbols ORDER BY id").all() as { id: string }[]).map((r) => r.id);
+      const routes = (d: Database) =>
+        (d.prepare("SELECT id FROM routes ORDER BY id").all() as { id: string }[]).map((r) => r.id);
+      expect(ids(viaSlnx)).toEqual(ids(viaSln));
+      expect(routes(viaSlnx)).toEqual(routes(viaSln));
+      expect(slnx.routesAnalyzed).toBe(sln.routesAnalyzed);
+    } finally {
+      viaSlnx.close();
+      viaSln.close();
+      rmSync(slnxPath, { force: true });
+    }
+  }, 120_000);
 
   it("indexes NuGet package dependencies from .csproj", async () => {
     const deps = db

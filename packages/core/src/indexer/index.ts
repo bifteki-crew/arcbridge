@@ -41,7 +41,7 @@ export type CSharpBackend = "roslyn" | "tree-sitter";
 
 /**
  * Detect the project language from files in the project root.
- * Priority: Unity (C#) → tsconfig.json (TS) → .csproj/.sln (C#) → go.mod (Go)
+ * Priority: Unity (C#) → tsconfig.json (TS) → .csproj/.sln/.slnx (C#) → go.mod (Go)
  * → pyproject.toml/requirements.txt/setup.py (Python) → package.json (TS) → default TS.
  * Unity check comes first because Unity auto-generates .sln files.
  * package.json without tsconfig is checked last to avoid misdetecting
@@ -527,5 +527,11 @@ function indexTypeScriptProject(
 }
 
 export type { IndexerOptions, IndexResult, ExtractedSymbol, SymbolKind, IndexerLanguage } from "./types.js";
-export { discoverDotnetServices, type DotnetProjectInfo } from "./dotnet-indexer.js";
+export {
+  discoverDotnetServices,
+  isSolutionFile,
+  pickSolutionFile,
+  solutionName,
+  type DotnetProjectInfo,
+} from "./dotnet-indexer.js";
 export { indexPackageDependencies } from "./package-deps.js";

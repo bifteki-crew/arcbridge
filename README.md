@@ -222,7 +222,7 @@ ArcBridge indexes code symbols and dependencies to power `arcbridge_query_symbol
 | Language | Status | Detection | Symbols | Dependencies | Routes |
 |----------|--------|-----------|---------|--------------|--------|
 | **TypeScript** | Stable | `tsconfig.json` | Full (TS compiler API) | imports, calls, extends, implements, type usage, JSX renders, context | Next.js App Router |
-| **C#/.NET** | Stable | `.csproj` / `.sln` / Unity markers | Full (Roslyn or tree-sitter) | imports, calls, extends, implements, type usage | ASP.NET Controllers, Minimal APIs |
+| **C#/.NET** | Stable | `.csproj` / `.sln` / `.slnx` / Unity markers | Full (Roslyn or tree-sitter) | imports, calls, extends, implements, type usage | ASP.NET Controllers, Minimal APIs |
 | **Python** | Experimental | `pyproject.toml` / `requirements.txt` / `setup.py` | Functions, classes, methods, async, constants, docstrings | calls, extends, type usage | FastAPI, Flask |
 | **Go** | Experimental | `go.mod` | Functions, structs, interfaces, methods, constants, doc comments | calls, struct/interface embedding, type usage | Gin, Chi, net/http |
 

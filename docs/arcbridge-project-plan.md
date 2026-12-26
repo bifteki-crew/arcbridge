@@ -1365,7 +1365,7 @@ The agent roles stay the same, but their context and checks expand:
 | .NET quality scenarios | **Done** | Startup time, GC pressure, async-all-the-way, CORS, health checks, structured logging, DI validation. |
 | dotnet-webapi template | **Done** | Config, building blocks, phases, tasks, arc42 docs. |
 | Package dependency tracking | **Done** | NuGet from .csproj + npm from package.json. Drift detection for undocumented packages. |
-| Multi-project .sln support | **Done** | Solution parsing, project discovery, test project detection. |
+| Multi-project .sln support | **Done** | Solution parsing, project discovery, test project detection. `.slnx` (the .NET 10 SDK default) supported too; `.sln` wins if both exist. |
 | DI container analysis | Deferred | Would provide richer dependency graph but not needed for MVP. |
 | EF Core model extraction | Deferred | Useful for data layer visibility but not blocking. |
 | Cross-language contract bridge | Deferred | OpenAPI spec matching — deferred until multi-service demand materializes. |

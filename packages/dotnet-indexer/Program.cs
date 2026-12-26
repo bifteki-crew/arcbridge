@@ -47,7 +47,7 @@ static async Task<int> RunAsync(string[] args)
     var sw = Stopwatch.StartNew();
     var projectRoot = Path.GetDirectoryName(projectPath)!;
 
-    // For .sln files, the project root is the solution directory
+    // For solution files (.sln/.slnx), the project root is the solution directory
     // For .csproj files, we may need to go up if the csproj is in a subdirectory
     var output = new IndexerOutput();
 
@@ -64,7 +64,9 @@ static async Task<int> RunAsync(string[] args)
 
         Microsoft.CodeAnalysis.Solution solution;
 
-        if (projectPath.EndsWith(".sln", StringComparison.OrdinalIgnoreCase))
+        // .slnx is the XML solution format the .NET 10 SDK creates by default
+        if (projectPath.EndsWith(".sln", StringComparison.OrdinalIgnoreCase) ||
+            projectPath.EndsWith(".slnx", StringComparison.OrdinalIgnoreCase))
         {
             solution = await workspace.OpenSolutionAsync(projectPath);
         }
